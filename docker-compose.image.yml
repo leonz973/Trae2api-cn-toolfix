@@ -1,6 +1,6 @@
 services:
   trae-cn-relay:
-    image: ghcr.io/autumnsentiment/trae2api-cn:latest
+    image: ghcr.io/${{ github.repository_owner }}/trae2api-cn:latest
     container_name: trae-cn-relay
     restart: unless-stopped
     env_file:
