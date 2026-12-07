@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
+
 import queue
 import socket
 import subprocess
@@ -185,3 +187,66 @@ def test_downloaded_helper_forwards_callback_to_baked_deployment_address(
         mock_relay.shutdown()
         mock_relay.server_close()
         relay_thread.join(timeout=5)
+
+
+def test_listener_survives_browser_preconnect_idle_socket(tmp_path):
+    """浏览器预连接只建 TCP 不发请求；单线程 HTTPServer 会被它永久堵死，后续请求全超时。"""
+
+    helper = tmp_path / "web_login.py"
+    helper.write_text(
+        (Path(__file__).resolve().parent.parent / "web_login.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    port = _available_listener_port()
+    origin = f"http://127.0.0.1:{port}"
+    child_env = os.environ.copy()
+    for name in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
+        child_env.pop(name, None)
+    child_env["NO_PROXY"] = "127.0.0.1,localhost"
+    child_env["PYTHONIOENCODING"] = "utf-8"
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-u",
+            str(helper),
+            "--no-open",
+            "--port",
+            str(port),
+            "--relay",
+            "http://127.0.0.1:1",
+        ],
+        cwd=tmp_path,
+        env=child_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    idle = None
+    try:
+        _await_helper(process, opener, origin)
+        idle = socket.create_connection(("127.0.0.1", port), timeout=2)
+        with opener.open(origin + "/healthz", timeout=3) as response:
+            assert response.status == 200
+        with opener.open(origin + "/", timeout=3) as response:
+            assert response.status == 200
+            assert "Trae CN Relay 授权" in response.read().decode("utf-8")
+    finally:
+        if idle is not None:
+            idle.close()
+        if process.poll() is None:
+            process.terminate()
+        try:
+            process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate(timeout=5)

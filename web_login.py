@@ -267,6 +267,9 @@ class RelayAuthHandler(http.server.BaseHTTPRequestHandler):
     client_id = DEFAULT_CLIENT_ID
     auth_url = DEFAULT_AUTH_URL
 
+    # 浏览器预连接会留下不发数据的空闲 socket，单线程下会永久占住 accept 循环
+    timeout = 15
+
     def log_message(self, fmt, *args):
         pass  # 不输出请求日志
 
@@ -438,6 +441,13 @@ function showMsg(id,text,ok){{ var el=document.getElementById(id);el.textContent
         self.wfile.write(body)
 
 
+class _ThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    """每个请求独立线程，避免空闲连接把整个监听器堵死。"""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 def main():
     args = parse_args()
     relay = normalize_relay_url(args.relay)
@@ -454,7 +464,7 @@ def main():
     handler.client_id = client_id
     handler.auth_url = auth_url
 
-    server = http.server.HTTPServer(("127.0.0.1", port), handler)
+    server = _ThreadingHTTPServer(("127.0.0.1", port), handler)
     print(f"Trae CN Relay 授权回调监听器已启动")
     print(f"  本地监听: http://127.0.0.1:{port}")
     print(f"  中转站:   {relay}")
