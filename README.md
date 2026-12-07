@@ -80,7 +80,7 @@ Node 或本项目源码，只需要 Docker、Docker Compose 和一个 `.env` 文
 
 ```bash
 cp .env.example .env
-docker pull ghcr.io/autumnsentiment/trae2api-cn:latest
+docker pull ghcr.io/${{ github.repository_owner }}/trae2api-cn:latest
 docker compose -f docker-compose.image.yml up -d
 ```
 
