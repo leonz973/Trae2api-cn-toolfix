@@ -1,13 +1,14 @@
 @echo off
+chcp 65001 >nul
 rem ============================================================
-rem  Trae2api-cn 授权助手（通用版）
-rem  中转站:   http://127.0.0.1:8000
-rem  本机回调: http://127.0.0.1:8765/authorize
-rem  生成时间: 自动生成
-rem  本机默认部署的通用版；其他部署请从控制台下载助手。
+rem  Trae2api-cn authorization helper (generic copy)
+rem  relay:          http://127.0.0.1:8000
+rem  local callback: http://127.0.0.1:8765/authorize
+rem  generated at:   auto
+rem  Generic copy for the default local deployment; use the console download for other deployments.
+rem  Keep this header ASCII-only: cmd.exe misparses UTF-8 before chcp takes effect.
 rem ============================================================
 setlocal enableextensions disabledelayedexpansion
-chcp 65001 >nul
 set "RELAY=http://127.0.0.1:8000"
 set "PORT=8765"
 set "HELPER=%~dp0web_login.py"
@@ -35,24 +36,38 @@ if errorlevel 1 (
   exit /b 1
 )
 
-where python >nul 2>nul
-if errorlevel 1 (
-  where py >nul 2>nul
-  if errorlevel 1 (
-    echo 未检测到 Python 3，请先安装 Python 并勾选 Add to PATH。
-    pause
-    exit /b 1
+set "PYCMD="
+rem 只认能真正执行的 Python：PATH 里的 python 可能只是 WindowsApps 商店占位别名
+py -3 -c "import sys;raise SystemExit(sys.version_info[0]!=3)" >nul 2>nul
+if not errorlevel 1 set "PYCMD=py -3"
+if not defined PYCMD (
+  python -c "import sys;raise SystemExit(sys.version_info[0]!=3)" >nul 2>nul
+  if not errorlevel 1 set "PYCMD=python"
+)
+if not defined PYCMD (
+  python3 -c "import sys;raise SystemExit(sys.version_info[0]!=3)" >nul 2>nul
+  if not errorlevel 1 set "PYCMD=python3"
+)
+if not defined PYCMD (
+  for /d %%D in ("%LOCALAPPDATA%\Programs\Python\Python3*" "%ProgramFiles%\Python3*") do (
+    if not defined PYCMD if exist "%%~fD\python.exe" (
+      "%%~fD\python.exe" -c "import sys;raise SystemExit(sys.version_info[0]!=3)" >nul 2>nul
+      if not errorlevel 1 set "PYCMD="%%~fD\python.exe""
+    )
   )
-  set "PYCMD=py -3"
-) else (
-  set "PYCMD=python"
+)
+if not defined PYCMD (
+  echo 未检测到可用的 Python 3（已尝试 py -3 / python / python3 及常见安装目录）。
+  echo 若已安装，请重装并勾选 Add to PATH，或在“应用执行别名”里关掉 python.exe。
+  pause
+  exit /b 1
 )
 
 echo [2/2] 启动本机授权监听器: http://127.0.0.1:%PORT%
 echo 浏览器会自动打开中转站授权页面，在该页面点击授权登录即可。
 %PYCMD% "%HELPER%" --relay "%RELAY%" --port "%PORT%"
 if errorlevel 1 (
-  echo 启动失败，请确认已安装 Python 3 并加入 PATH。
+  echo 启动失败（退出码 %ERRORLEVEL%），请查看上方 Python 报错信息。
   pause
   exit /b 1
 )

@@ -145,6 +145,25 @@ class RenderTests(unittest.TestCase):
         self.assertIn('RELAY="http://192.168.5.246:8000"', sh)
         self.assertTrue(sh.startswith("#!/bin/sh"))
 
+    def test_bat_launcher_detects_python_by_execution_and_keeps_ascii_header(self):
+        bat = auth_helper.render(
+            "bat",
+            template="",
+            relay_url="http://192.168.5.246:8000",
+            listener_port=8765,
+            generated_at="通用版",
+        )
+        # where python 会命中 WindowsApps 的商店占位别名（存在但执行退出码 49），
+        # 因此必须按“能否真正执行”来判定解释器。
+        self.assertNotIn("where python", bat)
+        self.assertIn('py -3 -c "import sys;raise SystemExit(sys.version_info[0]!=3)"', bat)
+        self.assertIn("if not defined PYCMD (", bat)
+        self.assertIn("%LOCALAPPDATA%\\Programs\\Python\\Python3*", bat)
+        # 头部必须纯 ASCII：cmd.exe 在 cp936 控制台下会把 chcp 之前的 UTF-8 中文
+        # 注释解析成命令，出现 "'中转站:' 不是内部或外部命令"。
+        header = bat.split("setlocal", 1)[0]
+        self.assertTrue(header.isascii(), header)
+
     def test_file_names_and_media_types(self):
         self.assertEqual(auth_helper.file_name("py"), "web_login.py")
         self.assertEqual(auth_helper.file_name("bat"), "start_auth.bat")
