@@ -3097,6 +3097,23 @@ def _convert_ide_native_messages(
 ) -> list[dict]:
     """Preserve caller-owned tool correlation for the legacy IDE adapter."""
 
+    options = options or {}
+    # 与 legacy raw 共用同一套历史预算（TRAE_RAW_MAX_MESSAGES /
+    # TRAE_RAW_MAX_HISTORY_CHARS，默认 80 条 / 12 万字符）。
+    # 这条路径此前完全没有截断：长会话会把几十万字符整个塞给上游，
+    # 上游把预算吃在输入上后输出 0 字（finish=length），网关只能判空报错。
+    # 截断必须放在注入 system 之前——runtime prompt 是必须送达的约束，
+    # 不能参与预算竞争（2026-12-07 8:56 事故）。
+    _original_count = len(messages)
+    messages, _omitted = raw_client._compact_raw_history(messages, options)
+    if _omitted > 0:
+        logger.info(
+            "ide native history compacted input_messages=%d output_messages=%d omitted=%d",
+            _original_count,
+            len(messages),
+            _omitted,
+        )
+
     result: list[dict] = []
     prepared = sanitize_assistant_history_messages(
         _messages_with_client_runtime(messages, options, native_tools=True)

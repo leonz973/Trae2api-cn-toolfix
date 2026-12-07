@@ -34,7 +34,7 @@ import secrets
 import sys
 import uuid as uuid_mod
 import zlib
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -678,6 +678,7 @@ PUBLIC_PATHS = {
     "/api/accounts/switch",
     "/api/accounts/remove",
     "/api/settings",
+    "/api/model-aliases",
     "/api/polling",
     "/api/polling-mode",
     "/api/max-mode",
@@ -771,6 +772,135 @@ def _decode_request_content(raw: bytes, content_encoding: str) -> bytes:
     return decoded
 
 
+# ── 模型别名映射（自 trae-cn-relay 移植）──────────────────────
+# 客户端可能用统一模型名（例如 new-api 侧对外叫 deepseek-v4-1-flash-1017），
+# 这里按别名表改回上游认的名字。只改 model 一个字段，其余原样。
+# 优先级：data/model_aliases.json（按 mtime 热加载，改文件即生效）
+#         > 环境变量 TRAE_MODEL_ALIASES（JSON 对象）。
+# 挂载点：_read_json_body 末尾 + model_echo_middleware 出口回显。
+_ALIAS_FILE = os.environ.get("TRAE_MODEL_ALIASES_FILE") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "data",
+    "model_aliases.json",
+)
+_alias_state: dict[str, Any] = {"mtime": None, "map": {}}
+
+
+def _clean_aliases(data: Any) -> dict[str, str]:
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in data.items():
+        key = str(k).strip()
+        val = str(v).strip()
+        if key and val:
+            out[key] = val
+    return out
+
+
+def _env_aliases() -> dict[str, str]:
+    raw = os.environ.get("TRAE_MODEL_ALIASES", "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        logger.warning("TRAE_MODEL_ALIASES is not valid JSON, ignored")
+        return {}
+    return _clean_aliases(data)
+
+
+def _load_model_aliases(force: bool = False) -> dict[str, str]:
+    """读取别名表；文件存在时按 mtime 决定是否重读，改文件即热生效。"""
+    try:
+        stat = os.stat(_ALIAS_FILE)
+    except OSError:
+        return _env_aliases()
+    if force or _alias_state["mtime"] != stat.st_mtime:
+        try:
+            with open(_ALIAS_FILE, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception as exc:
+            logger.warning("model alias file unreadable: %s", exc)
+            return _alias_state["map"] or _env_aliases()
+        _alias_state["map"] = _clean_aliases(data)
+        _alias_state["mtime"] = stat.st_mtime
+    return _alias_state["map"]
+
+
+def _write_model_aliases(aliases: dict[str, str]) -> None:
+    """原子写入别名文件，并让缓存立即失效。"""
+    os.makedirs(os.path.dirname(_ALIAS_FILE), exist_ok=True)
+    # 固定 .tmp 名在多 worker 并发保存时会互相截断，replace 后文件半截。
+    # 用带 pid + uuid 的唯一名。
+    tmp = f"{_ALIAS_FILE}.{os.getpid()}.{uuid_mod.uuid4().hex[:8]}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(aliases, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, _ALIAS_FILE)
+    try:
+        os.chmod(_ALIAS_FILE, 0o644)
+    except OSError:
+        pass
+    _alias_state["mtime"] = None
+
+
+def _apply_model_alias(body: dict, trace_id: str = "", request: Request = None) -> None:
+    """就地替换 body["model"]，只动这一个字段；并记住客户端原名供响应回显。"""
+    aliases = _load_model_aliases()
+    if not aliases or not isinstance(body, dict):
+        return
+    model = str(body.get("model") or "").strip()
+    if not model:
+        return
+    target = aliases.get(model)
+    if target and target != model:
+        body["model"] = target
+        # 响应出口用它把 model 改回去，避免暴露内部改名
+        if request is not None:
+            try:
+                request.state.original_model = model
+            except Exception:
+                pass
+        logger.info("model alias id=%s %s -> %s", trace_id or "-", model, target)
+
+
+# 请求体硬上限：Starlette 的 request.body() 会把整个上传缓冲进内存，
+# 事后检查 Content-Length 没有意义——超大 body（或未鉴权的恶意 POST）
+# 会先 OOM。增量读取，越过上限立即中断（自 trae-cn-relay 移植）。
+_MAX_REQUEST_BYTES = max(1024, int(os.environ.get("TRAE_MAX_REQUEST_BYTES", str(64 * 1024 * 1024))))
+
+
+async def _read_raw_body_bounded(request: Request) -> bytes:
+    """Read a request body with a hard byte ceiling."""
+
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > _MAX_REQUEST_BYTES:
+        raise _RequestBodyError(
+            "Request body exceeds the configured limit", raw_bytes=int(declared)
+        )
+    try:
+        chunks: list[bytes] = []
+        total = 0
+        async for piece in request.stream():
+            total += len(piece)
+            if total > _MAX_REQUEST_BYTES:
+                raise _RequestBodyError(
+                    "Request body exceeds the configured limit", raw_bytes=total
+                )
+            chunks.append(piece)
+        return b"".join(chunks)
+    except _RequestBodyError:
+        raise
+    except Exception as exc:
+        # A client that disconnects while still uploading must never look like
+        # an accepted empty task. Report it as a request-body failure, before
+        # any upstream route is selected.
+        raise _RequestBodyError(
+            "Request body could not be read before the upload completed"
+        ) from exc
+
+
 async def _read_json_body(
     request: Request,
     *,
@@ -786,7 +916,7 @@ async def _read_json_body(
     """
 
     try:
-        raw = await request.body()
+        raw = await _read_raw_body_bounded(request)
     except Exception as exc:
         # A client that disconnects while still uploading must never look like
         # an accepted empty task. Report it as a request-body failure, before
@@ -837,6 +967,7 @@ async def _read_json_body(
         content_encoding or "identity",
         ",".join(sorted(str(key) for key in body.keys())),
     )
+    _apply_model_alias(body, trace_id, request)
     return body, raw_size
 
 
@@ -4741,14 +4872,38 @@ async def _deferred_dispatch_stream(
         observed_model_event = False
         saw_error = False
         pending_terminal_chunks: list[str] = []
+        # 单轮周期性复读检测（自 trae-cn-relay 移植）：正文+reasoning 一起
+        # 进滑窗，命中即停止转发并补发终止帧，剩下的垃圾不再灌给客户端。
+        loop_scan = ""
+        loop_text_len = 0
+        loop_window = continuation.looping_window_size()
+        loop_stopped = False
 
         def public_chunks(chunk: str):
             nonlocal upstream_chunks, upstream_payload_chunks
             nonlocal upstream_observed_model_event
             nonlocal saw_done, stream_status, sent_start_event
             nonlocal saw_model_output, observed_model_event, saw_error
+            nonlocal loop_scan, loop_text_len, loop_stopped
             text = _chunk_text_delta(chunk)
             reasoning = _chunk_reasoning_delta(chunk)
+            if not loop_stopped and (text or reasoning):
+                loop_scan = (loop_scan + text + reasoning)[-loop_window:]
+                loop_text_len += len(text)
+                if continuation._text_is_looping(loop_scan):
+                    loop_stopped = True
+                    logger.warning(
+                        "text loop in public stream id=%s text_len=%d",
+                        request_id,
+                        loop_text_len,
+                    )
+                    for tail_chunk in _synthetic_terminal_chunks(model):
+                        if "data: [DONE]" in tail_chunk:
+                            saw_done = True
+                            stream_status = "completed"
+                        upstream_chunks += 1
+                        yield tail_chunk
+                    return
             has_tools = _chunk_has_tool_calls(chunk)
             has_output = bool(text.strip() or reasoning.strip() or has_tools)
             saw_model_output = saw_model_output or has_output
@@ -4799,6 +4954,13 @@ async def _deferred_dispatch_stream(
                 block, buffer = buffer.split("\n\n", 1)
                 for public_chunk in public_chunks(block + "\n\n"):
                     yield public_chunk
+            if loop_stopped:
+                break
+        if loop_stopped:
+            # 复读熔断已补发终止帧：关掉上游连接，跳过残留缓冲与
+            # 空流判定，直接结束本次转发。
+            await close_current()
+            return
         if buffer.strip():
             for public_chunk in public_chunks(buffer):
                 yield public_chunk
@@ -5139,6 +5301,8 @@ async def _stream_with_continuation(
                 continuation.repeat_guard_max_unit(),
             )
         repeat_hit = False
+        loop_scan = ""
+        loop_window = continuation.looping_window_size()
         async for raw_chunk in current_response:
             for chunk in complete_blocks(raw_chunk):
                 if contract_enabled:
@@ -5180,8 +5344,21 @@ async def _stream_with_continuation(
                             len(round_text) + len(text_delta),
                         )
                         break
+                reasoning_delta = _chunk_reasoning_delta(chunk)
                 round_text += text_delta
-                round_reasoning += _chunk_reasoning_delta(chunk)
+                round_reasoning += reasoning_delta
+                # 单轮周期性复读检测（自 trae-cn-relay 移植）：检测文本必须
+                # 同时包含正文与 reasoning，否则「思考里无限循环」完全看不见
+                # （relay 2026-12-05 实证：正文 306 字符才触发，重复发生在 reasoning）。
+                loop_scan = (loop_scan + text_delta + reasoning_delta)[-loop_window:]
+                if continuation._text_is_looping(loop_scan):
+                    repeat_hit = True
+                    logger.warning(
+                        "text loop in one round id=%s text_len=%d",
+                        request_id,
+                        len(round_text),
+                    )
+                    break
                 yield chunk
             if repeat_hit:
                 break
@@ -5225,8 +5402,18 @@ async def _stream_with_continuation(
                         len(round_text) + len(text_delta),
                     )
                     break
+            reasoning_delta = _chunk_reasoning_delta(chunk)
             round_text += text_delta
-            round_reasoning += _chunk_reasoning_delta(chunk)
+            round_reasoning += reasoning_delta
+            loop_scan = (loop_scan + text_delta + reasoning_delta)[-loop_window:]
+            if continuation._text_is_looping(loop_scan):
+                repeat_hit = True
+                logger.warning(
+                    "text loop in one round id=%s text_len=%d",
+                    request_id,
+                    len(round_text),
+                )
+                break
             yield chunk
 
         if repeat_hit:
@@ -5367,6 +5554,21 @@ async def _stream_with_continuation(
         ]
     for chunk in finish_chunks:
         yield chunk
+
+
+def _synthetic_terminal_chunks(model: str) -> list[str]:
+    """构造终止帧：在流被提前打断时补发。
+
+    public_chunks 的生成器一旦不再 yield chunk，`data: [DONE]` 就永远
+    发不出来，OpenAI 兼容客户端会一直等到超时（relay 2026-12-05 两轮
+    审查独立命中的问题）。复用与 _stream_error_event_free_finish 相同
+    的帧形状：finish_reason=stop + [DONE]。
+    """
+
+    return [
+        _stream_error_event_free_finish(model),
+        "data: [DONE]\n\n",
+    ]
 
 
 def _stream_error_event_free_finish(model: str) -> str:
@@ -14572,6 +14774,85 @@ async def auth_middleware(request: Request, call_next):
     return await call_next(request)
 
 
+def _echo_model_in_text(text: str, original: str) -> str:
+    """把文本里的 JSON model 字段改回 original（兼容 SSE 的 data: 行）。"""
+    if not text or '"model"' not in text:
+        return text
+    out = []
+    for line in text.split("\n"):
+        idx = line.find("data: ")
+        prefix = ""
+        payload = line
+        if idx >= 0:
+            prefix = line[: idx + 6]
+            payload = line[idx + 6:]
+        stripped = payload.strip()
+        if not stripped.startswith("{") or '"model"' not in stripped:
+            out.append(line)
+            continue
+        try:
+            obj = json.loads(stripped)
+        except Exception:
+            out.append(line)
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("model"), str):
+            obj["model"] = original
+            out.append(prefix + json.dumps(obj, ensure_ascii=False))
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
+@app.middleware("http")
+async def model_echo_middleware(request: Request, call_next):
+    """响应出口把 model 改回客户端请求的原名，做到对外零痕迹。
+
+    与别名表（_apply_model_alias）配套：入口把别名换成上游真名后，
+    出口再换回去，客户端看到的始终是它自己请求的名字。
+    """
+    response = await call_next(request)
+    original = str(getattr(request.state, "original_model", "") or "").strip()
+    if not original:
+        return response
+    ctype = (response.headers.get("content-type") or "").lower()
+    if "application/json" in ctype:
+        chunks = []
+        async for chunk in response.body_iterator:
+            chunks.append(chunk if isinstance(chunk, bytes) else str(chunk).encode())
+        raw = b"".join(chunks)
+        rewritten = _echo_model_in_text(raw.decode("utf-8", "replace"), original).encode()
+        headers = dict(response.headers)
+        headers["content-length"] = str(len(rewritten))
+        return Response(
+            content=rewritten,
+            status_code=response.status_code,
+            headers=headers,
+            media_type=response.media_type,
+        )
+    if "text/event-stream" in ctype:
+        async def echo_gen():
+            # 客户端提前断开时（GeneratorExit / CancelledError），必须显式关闭
+            # 上游迭代器，否则连接与账号槽位会一直挂着。
+            try:
+                async for chunk in response.body_iterator:
+                    text = chunk.decode("utf-8", "replace") if isinstance(chunk, bytes) else str(chunk)
+                    yield _echo_model_in_text(text, original).encode()
+            finally:
+                closer = getattr(response.body_iterator, "aclose", None)
+                if closer is not None:
+                    try:
+                        await closer()
+                    except Exception:
+                        logger.debug("model-echo: closing body iterator failed", exc_info=True)
+        return StreamingResponse(
+            echo_gen(),
+            status_code=response.status_code,
+            headers=dict(response.headers),
+            media_type=response.media_type,
+        )
+    return response
+
+
 @app.get("/")
 async def root():
     return {"service": "trae-cn-relay", "status": "ok"}
@@ -16450,6 +16731,30 @@ def _truthy(value: Any) -> bool:
     if isinstance(value, str):
         return value.strip().lower() in {"1", "true", "yes", "on"}
     return bool(value)
+
+
+@app.get("/api/model-aliases")
+async def api_get_model_aliases():
+    """读取当前模型别名映射。"""
+    return JSONResponse({"success": True, "aliases": _load_model_aliases(force=True)})
+
+
+@app.post("/api/model-aliases")
+async def api_set_model_aliases(request: Request):
+    """保存模型别名映射：写 data/model_aliases.json，按 mtime 热生效。"""
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"success": False, "error": "Invalid JSON body"}, status_code=400)
+    raw = body.get("aliases") if isinstance(body, dict) else None
+    if not isinstance(raw, dict):
+        return JSONResponse({"success": False, "error": "aliases must be an object"}, status_code=400)
+    clean = _clean_aliases(raw)
+    try:
+        _write_model_aliases(clean)
+    except Exception as exc:
+        return JSONResponse({"success": False, "error": "write failed: %s" % exc}, status_code=500)
+    return JSONResponse({"success": True, "aliases": clean, "count": len(clean)})
 
 
 @app.get("/api/reasoning-output")

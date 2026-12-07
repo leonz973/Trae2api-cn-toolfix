@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections import Counter
 from typing import Any, Mapping, Optional, Sequence
 
 # Every alias the relay's translators and Trae itself use for "the model ran
@@ -143,6 +144,95 @@ def repeat_guard_min_repeats() -> int:
 
 def repeat_guard_max_unit() -> int:
     return _env_int("TRAE_REPEAT_GUARD_MAX_UNIT", 40, 4)
+
+
+# ── 单轮内复读熔断（自 trae-cn-relay v1.1.2x 移植） ─────────────
+# 上游在一轮之内反复吐同一句话（2026-12-05 实证：一次响应 143 个 block、
+# 911 字符，全是「继续截图。继续执行。」的排列组合）。这不是续写问题，
+# 轮次闸门管不到——必须在这一轮内就切断。
+_TEXT_REPEAT_WINDOW = 30          # 只看尾部最后 30 句
+_TEXT_REPEAT_MIN_SENTENCES = 8    # 少于 8 句不判
+# 门槛必须足够低，否则熔断来不及：检测到的时候重复内容已经发出去了。
+# 实测事故——306 字符才触发，用户已经看到一大段「继续。现在改。」
+# 的重复。当时门槛是 200 字符 / 16 句，启动太晚。降到 80 / 8 句，
+# 4 个完整循环就切，用户最多看到 4 遍重复而不是 20 遍。
+_TEXT_REPEAT_MIN_CHARS = 80
+# 检测文本只保留尾部这么多字符。``scan`` 是整轮累加（正文+reasoning），
+# 长思考流能到几十万字符，每收一个 chunk 就 re.split 全串是 O(n²)，
+# 会持续同步占用事件循环。窗口只要覆盖 _TEXT_REPEAT_WINDOW 句即可，
+# 8000 字符足够。
+_TEXT_SCAN_WINDOW = 8000
+# 只看短周期：真复读是「继续截图。继续执行。」这种 1~8 句的循环，
+# 周期越长越不可能是复读（长周期=正常行文）。
+_TEXT_REPEAT_PERIODS = (1, 2, 3, 4, 5, 6, 7, 8)
+# 周期覆盖率门槛：seg[i] == seg[i-period] 的比例要 >= 90%。
+# 正常中文回复里相邻句几乎不可能相同，唯一率再低也到不了 90% 周期覆盖。
+_TEXT_REPEAT_MIN_COVERAGE = 0.9
+# 至少完整循环 4 次，避免把「同一句说了两遍」当成复读。
+_TEXT_REPEAT_MIN_CYCLES = 4
+# 判据一（主判据）：最高频句至少重复这么多次，且句子种类占比不超过该值。
+# 正常中文回复 30 句里通常有 25 种以上（占比 > 0.8）；复读只剩个位数种类。
+# 用占比而不是绝对种类数，是为了让判据与窗口长度无关。
+_TEXT_REPEAT_MIN_TOP_COUNT = 4
+_TEXT_REPEAT_MAX_UNIQUE_RATIO = 0.5
+
+
+def _text_is_looping(text: str) -> bool:
+    """尾部是否在按固定周期循环 = 在复读。
+
+    判据是**周期性**，不是「唯一句占比」。此前用唯一率，中文短句密集的
+    正常回复天然唯一率就低，2026-12-05 两次误伤（64 字符、208 字符）
+    都是这个原因——把用户要的回答截断了。周期性是复读的本质特征：
+    真复读是「继续截图。继续执行。」交替，周期 2、覆盖 100%；
+    正常行文相邻句永不相同，任何短周期的覆盖率都接近 0。
+
+    两道判据（任一命中即判复读）：
+      1. 句子种类占比 <= 50% 且最高频句重复 >= 4 次 —— 稳，覆盖半规律复读；
+      2. 存在周期 p ∈ [1,8]，使尾部 seg[i] == seg[i-p] 的比例 >= 90%
+         且至少完整循环 4 次 —— 覆盖严格周期复读。
+    共同门槛：长度 >= 80 字符、至少 8 句（低于此不判，避免误伤短回答）。
+    硬排除：含代码围栏或大表格直接放行（结构化内容本就重复）。
+    取舍仍是「宁可漏拦，不可误伤」。
+    """
+
+    if len(text) < _TEXT_REPEAT_MIN_CHARS:
+        return False
+    if "```" in text:
+        return False
+    # 大表格同理：分隔线与重复的结构化行会拉低唯一率，真复读不带表格。
+    if text.count("|") >= 12:
+        return False
+    parts = [p.strip() for p in re.split(r"[。！？!?\n]+|\.(?=\s|$)", text) if p.strip()]
+    seg = parts[-_TEXT_REPEAT_WINDOW:]
+    n = len(seg)
+    if n < _TEXT_REPEAT_MIN_SENTENCES:
+        return False
+    counts = Counter(seg)
+    top = max(counts.values())
+    # 判据一：句子种类极少 + 最高频句重复够多。
+    # 半规律复读（「继续。现在改。继续。现在改。」）的周期会随尾部截断
+    # 错位——实测 40 句只有 3 种，周期 4 但覆盖率只有 0.61，单靠周期性
+    # 判据漏掉了。种类占比才是更稳的信号：正常行文 30 句至少有 25 种，
+    # 复读则只剩个位数。
+    if top >= _TEXT_REPEAT_MIN_TOP_COUNT and (
+        len(counts) / n <= _TEXT_REPEAT_MAX_UNIQUE_RATIO
+    ):
+        return True
+    # 判据二：严格周期性。短周期全覆盖也是复读，补上判据一漏掉的规整情形。
+    for period in _TEXT_REPEAT_PERIODS:
+        if n < period * _TEXT_REPEAT_MIN_CYCLES:
+            continue
+        span = n - period
+        matches = sum(1 for i in range(period, n) if seg[i] == seg[i - period])
+        if matches / span >= _TEXT_REPEAT_MIN_COVERAGE:
+            return True
+    return False
+
+
+def looping_window_size() -> int:
+    """尾部滑窗大小（字符），供调用方做 scan 缓冲截断。"""
+
+    return _TEXT_SCAN_WINDOW
 
 
 def _meaningful_repeat_unit(unit: str) -> bool:

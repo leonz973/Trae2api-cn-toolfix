@@ -2889,6 +2889,10 @@ async def translate_ide_stream(
         raw = line.strip()
         if not raw:
             continue
+        if raw.startswith(";") or raw.startswith(":"):
+            # Trae 的保活行（形如 `;Processing_<ts>_<id>`）与 SSE 注释行都不是协议帧。
+            # 之前走到「非 data 行」分支里静默丢弃，但会污染空流判定。
+            continue
         if raw.lower().startswith("event:"):
             pending_event = _normalize_event_name(raw[6:].strip())
             # Keep the event line itself as a terminal marker.  The normal SSE
@@ -2903,6 +2907,11 @@ async def translate_ide_stream(
         if payload.upper() == "[DONE]":
             saw_terminal = True
             break
+        # `data:;Processing_<ts>_<id>` —— 保活串被包在 data 前缀里。行级判断
+        # 拦不住（行首是 data:），必须在这里再拦一次。否则保活串会走
+        # json.loads 失败分支，把真正的解析失败淹没。
+        if payload.startswith(";") or payload.startswith(":"):
+            continue
         try:
             obj = json.loads(payload)
         except Exception:
@@ -4277,6 +4286,13 @@ async def collect_nonstream_ide(
         if not line:
             continue
         line = line.strip()
+        if not line:
+            continue
+        # Trae 保活行（`;Processing_<ts>_<id>`）与 SSE 注释行不是协议帧。
+        # 流式路径早已跳过，非流式这里也要拦：`data:;Processing_...` 会进
+        # json.loads 失败分支，纯噪音。
+        if line.startswith(";") or line.startswith(":"):
+            continue
         if line.lower().startswith("event:"):
             pending_event = _normalize_event_name(line[6:].strip())
             terminal_event_pending = pending_event == "done"
@@ -4284,6 +4300,9 @@ async def collect_nonstream_ide(
         if not line.lower().startswith("data:"):
             continue
         payload = line[5:].strip()
+        # `data:` 后面直接跟保活串时同样不是 JSON 帧。
+        if payload.startswith(";") or payload.startswith(":"):
+            continue
         if payload.upper() == "[DONE]":
             saw_terminal = True
             break

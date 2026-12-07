@@ -1213,6 +1213,21 @@ def build_traecode_messages(
 
     if not messages:
         raise ValueError("messages cannot be empty")
+    options = options or {}
+    # 与其它 raw 通道共用同一套历史预算（TRAE_RAW_MAX_MESSAGES /
+    # TRAE_RAW_MAX_HISTORY_CHARS，默认 80 条 / 12 万字符）。
+    # 这条路径此前完全没有截断：40 万字符会整个发给上游，上游把预算
+    # 耗在输入上后输出 0 字（finish=length），网关判空且已计费不可重试
+    # （2026-12-07 08:56 事故）。
+    _original_count = len(messages)
+    messages, _omitted = _compact_raw_history(messages, options)
+    if _omitted > 0:
+        logger.info(
+            "traecode history compacted input_messages=%d output_messages=%d omitted=%d",
+            _original_count,
+            len(messages),
+            _omitted,
+        )
     result: list[dict[str, Any]] = []
     for message in messages:
         if not isinstance(message, Mapping):
